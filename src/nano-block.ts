@@ -5,6 +5,7 @@ import {
   computeStateBlockHash,
   hexToBytes,
   nanoAddressToPublicKey,
+  publicKeyToNanoAddress,
 } from "./blake2b.js";
 import { verifyNanoSignature } from "./math.js";
 import { signStealthHash } from "./stealth.js";
@@ -159,13 +160,50 @@ export function signStealthStateBlock(
   };
 }
 
-/** Convenience helper to build & sign a Nano state `receive` / `open` block for a stealth address. */
+/**
+ * Returns the balance held at `previous`, taken from the frontier block itself. Its hash must equal
+ * `previous`, so a stale or false balance reported by a node cannot turn into a wrong amount.
+ */
+function verifiedBalance(params: {
+  account: string;
+  previous: string;
+  previousBlock: PrepareNanoStateBlockInput | undefined;
+  currentBalanceRaw: string | undefined;
+}): bigint {
+  if (!params.previousBlock) {
+    throw new StealthError(
+      "PREVIOUS_BLOCK_REQUIRED",
+      "previousBlock (the account's frontier state block) is required to verify the current balance"
+    );
+  }
+  const prev = prepareNanoStateBlock({ ...params.previousBlock });
+  if (prev.hash !== params.previous.toUpperCase()) {
+    throw new StealthError("PREVIOUS_BLOCK_MISMATCH", "previousBlock does not hash to previous");
+  }
+  if (publicKeyToNanoAddress(nanoAddressToPublicKey(prev.block.account)!) !== params.account) {
+    throw new StealthError("PREVIOUS_BLOCK_MISMATCH", "previousBlock belongs to a different account");
+  }
+  if (params.currentBalanceRaw !== undefined && params.currentBalanceRaw !== prev.block.balance) {
+    throw new StealthError("INVALID_BALANCE", "currentBalanceRaw does not match the balance in previousBlock");
+  }
+  return BigInt(prev.block.balance);
+}
+
+/**
+ * Convenience helper to build & sign a Nano state `receive` / `open` block for a stealth address.
+ *
+ * On an opened account `previousBlock` is required. A receive built on a balance that is too low is a
+ * valid SEND of the difference to the source block hash, which nobody can spend.
+ * `amountRaw` must be the exact amount of the source block; the network rejects any other value.
+ */
 export function createStealthReceiveBlock(params: {
   oneTimeKey: OneTimeSpendKey;
   /** Previous frontier hash (omit or pass 64 zeros for an `open` block). */
   previous?: string;
   representative: string;
-  /** Current account balance in raw ("0" for open). */
+  /** The account's frontier state block. Required when `previous` is non-zero; must hash to it. */
+  previousBlock?: PrepareNanoStateBlockInput;
+  /** Current balance in raw. Optional cross-check against previousBlock ("0" for open). */
   currentBalanceRaw?: string;
   /** Incoming receivable amount in raw. */
   amountRaw: string;
@@ -183,12 +221,28 @@ export function createStealthReceiveBlock(params: {
   if (params.sourceBlockHash === ZERO_HASH) {
     throw new StealthError("INVALID_LINK", "sourceBlockHash must not be all zeros");
   }
-  const current = params.currentBalanceRaw ?? "0";
-  if (typeof current !== "string" || !UINT_RE.test(current)) {
+  const { currentBalanceRaw, previousBlock } = params;
+  if (
+    currentBalanceRaw !== undefined &&
+    (typeof currentBalanceRaw !== "string" || !UINT_RE.test(currentBalanceRaw))
+  ) {
     throw new StealthError("INVALID_BALANCE", "currentBalanceRaw must be a canonical integer string");
   }
-  if (previous === ZERO_HASH && current !== "0") {
-    throw new StealthError("INVALID_BALANCE", "Opening block (zero previous) must have currentBalanceRaw of 0");
+  let current = 0n;
+  if (previous === ZERO_HASH) {
+    if ((currentBalanceRaw ?? "0") !== "0") {
+      throw new StealthError("INVALID_BALANCE", "Opening block (zero previous) must have currentBalanceRaw of 0");
+    }
+    if (previousBlock !== undefined) {
+      throw new StealthError("PREVIOUS_BLOCK_MISMATCH", "An opening block has no previousBlock");
+    }
+  } else {
+    current = verifiedBalance({
+      account: params.oneTimeKey.oneTimeAddress,
+      previous,
+      previousBlock,
+      currentBalanceRaw,
+    });
   }
   if (typeof params.amountRaw !== "string" || !UINT_RE.test(params.amountRaw)) {
     throw new StealthError("INVALID_AMOUNT", "amountRaw must be a canonical integer string");
@@ -197,7 +251,7 @@ export function createStealthReceiveBlock(params: {
   if (amount <= 0n) {
     throw new StealthError("INVALID_AMOUNT", "amountRaw must be greater than zero");
   }
-  const newBalance = BigInt(current) + amount;
+  const newBalance = current + amount;
   if (newBalance > UINT128_MAX) {
     throw new StealthError("INVALID_BALANCE", "Resulting balance exceeds uint128 maximum");
   }
@@ -212,13 +266,19 @@ export function createStealthReceiveBlock(params: {
   return signStealthStateBlock(prepared, params.oneTimeKey);
 }
 
-/** Convenience helper to build & sign a Nano state `send` block sweeping a stealth balance to `destination`. */
+/**
+ * Convenience helper to build & sign a Nano state `send` block sweeping a stealth balance to `destination`.
+ * Without `amountRaw` it sends the entire balance. With it, `previousBlock` is required, because
+ * understating the balance would send more than `amountRaw`.
+ */
 export function createStealthSweepBlock(params: {
   oneTimeKey: OneTimeSpendKey;
   previous: string;
   representative: string;
   currentBalanceRaw: string;
-  /** Amount to send/sweep in raw (defaults to entire currentBalanceRaw). */
+  /** The account's frontier state block; must hash to `previous`. Required with `amountRaw`. */
+  previousBlock?: PrepareNanoStateBlockInput;
+  /** Amount to send in raw (defaults to the entire balance). */
   amountRaw?: string;
   destination: string;
   work?: string;
@@ -232,6 +292,14 @@ export function createStealthSweepBlock(params: {
   const current = BigInt(params.currentBalanceRaw);
   if (current > UINT128_MAX) {
     throw new StealthError("INVALID_BALANCE", "currentBalanceRaw exceeds uint128 maximum");
+  }
+  if (params.amountRaw !== undefined || params.previousBlock !== undefined) {
+    verifiedBalance({
+      account: params.oneTimeKey.oneTimeAddress,
+      previous: params.previous,
+      previousBlock: params.previousBlock,
+      currentBalanceRaw: params.currentBalanceRaw,
+    });
   }
   const amountStr = params.amountRaw ?? params.currentBalanceRaw;
   if (typeof amountStr !== "string" || !UINT_RE.test(amountStr)) {
