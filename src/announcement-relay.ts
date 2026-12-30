@@ -4,6 +4,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
+import { AnnouncementStore } from "./announcement-store.js";
 import { validateAnnouncement } from "./stealth.js";
 import {
   StealthError,
@@ -25,19 +26,26 @@ export interface AnnouncementRelayOptions {
   requireAuthOnRead?: boolean;
   /** Allow passing authToken via WS ?token=... query param (defaults to !allowNonLoopback). */
   allowQueryToken?: boolean;
-  /** Max stored announcements in bounded ring buffer (default 10_000). */
+  /**
+   * File that keeps announcements, sequence numbers, and the epoch across restarts. Without it
+   * everything is lost when the process ends. Use one file per relay process.
+   */
+  dataFile?: string;
+  /** Max stored announcements; the oldest are dropped first (default 100_000). */
   maxAnnouncements?: number;
   /** Max HTTP POST JSON body size in bytes (default 4 KiB). */
   maxBodyBytes?: number;
-  /** Max concurrent WebSocket connections per client IP (default 10). */
+  /** Max concurrent WebSocket connections per client IP or IPv6 /64 (default 10). An IPv6 /48 gets 4 times this. */
   maxConnectionsPerIp?: number;
   /** Global max concurrent WebSocket connections (default 1000). */
   maxTotalConnections?: number;
   /** Max outbound buffered bytes per WebSocket client (default 256 KiB). */
   maxBufferedBytes?: number;
-  /** Max POST requests per minute per client IP (default 60). */
+  /** Max POST requests per minute per client IP or IPv6 /64 (default 60). An IPv6 /48 gets 4 times this. */
   maxPostsPerMinPerIp?: number;
-  /** Max GET /announcements requests per minute per client IP (default 300). */
+  /** Max POST requests per minute from all clients together (default 600). */
+  maxPostsPerMinTotal?: number;
+  /** Max GET /announcements requests per minute per client IP or IPv6 /64 (default 300). An IPv6 /48 gets 4 times this. */
   maxReadsPerMinPerIp?: number;
   /** Max tracked rate-limit buckets per map (LRU evicted, default 4096). */
   maxRateBuckets?: number;
@@ -329,6 +337,36 @@ class LruRateLimiter {
   }
 }
 
+const SITE_FACTOR = 4;
+
+/** The /48 containing a normalized /64, or null for other clients. One customer often gets a whole /48. */
+function sitePrefix(ip: string): string | null {
+  const m = /^((?:[0-9a-f]+:){3})[0-9a-f]+::\/64$/.exec(ip);
+  return m ? `${m[1]}:/48` : null;
+}
+
+/** Rate limits per client, per IPv6 /48, and optionally for all clients together. */
+export class ClientRateLimiter {
+  readonly #perClient: LruRateLimiter;
+  readonly #perSite: LruRateLimiter;
+  readonly #total: LruRateLimiter | undefined;
+
+  constructor(maxPerMin: number, maxBuckets: number, maxTotalPerMin?: number) {
+    this.#perClient = new LruRateLimiter(maxPerMin, maxBuckets);
+    this.#perSite = new LruRateLimiter(maxPerMin * SITE_FACTOR, maxBuckets);
+    this.#total = maxTotalPerMin === undefined ? undefined : new LruRateLimiter(maxTotalPerMin, 1);
+  }
+
+  allow(ip: string): boolean {
+    const site = sitePrefix(ip);
+    return (
+      this.#perClient.allow(ip) &&
+      (site === null || this.#perSite.allow(site)) &&
+      (this.#total === undefined || this.#total.allow("*"))
+    );
+  }
+}
+
 interface WsClientState {
   socket: WebSocket;
   ip: string;
@@ -364,32 +402,43 @@ export async function createAnnouncementRelay(
     throw new StealthError("INVALID_OPTION", `port must be an integer in [0, 65535], got ${String(port)}`);
   }
 
-  const maxAnnouncements = assertPositiveInt(options.maxAnnouncements ?? 10_000, "maxAnnouncements");
+  const maxAnnouncements = assertPositiveInt(options.maxAnnouncements ?? 100_000, "maxAnnouncements");
   const maxBodyBytes = assertPositiveInt(options.maxBodyBytes ?? 4096, "maxBodyBytes");
   const maxConnectionsPerIp = assertPositiveInt(options.maxConnectionsPerIp ?? 10, "maxConnectionsPerIp");
   const maxTotalConnections = assertPositiveInt(options.maxTotalConnections ?? 1000, "maxTotalConnections");
   const maxBufferedBytes = assertPositiveInt(options.maxBufferedBytes ?? 256 * 1024, "maxBufferedBytes");
   const maxPostsPerMinPerIp = assertPositiveInt(options.maxPostsPerMinPerIp ?? 60, "maxPostsPerMinPerIp");
+  const maxPostsPerMinTotal = assertPositiveInt(options.maxPostsPerMinTotal ?? 600, "maxPostsPerMinTotal");
   const maxReadsPerMinPerIp = assertPositiveInt(options.maxReadsPerMinPerIp ?? 300, "maxReadsPerMinPerIp");
   const maxRateBuckets = assertPositiveInt(options.maxRateBuckets ?? 4096, "maxRateBuckets");
   const heartbeatIntervalMs = assertPositiveInt(options.heartbeatIntervalMs ?? 30_000, "heartbeatIntervalMs");
 
-  let nextSeq = 1;
-  const records: StoredAnnouncementRecord[] = [];
-  const seenKeys = new Set<string>();
+  // Opened once the port is ours, so a second relay started by mistake never touches the file.
+  let store: AnnouncementStore;
   const connsByIp = new Map<string, number>();
-  const postLimiter = new LruRateLimiter(maxPostsPerMinPerIp, maxRateBuckets);
-  const readLimiter = new LruRateLimiter(maxReadsPerMinPerIp, maxRateBuckets);
+  const postLimiter = new ClientRateLimiter(maxPostsPerMinPerIp, maxRateBuckets, maxPostsPerMinTotal);
+  const readLimiter = new ClientRateLimiter(maxReadsPerMinPerIp, maxRateBuckets);
   const wsClients = new Set<WsClientState>();
 
-  function decrementIp(ip: string): void {
-    const count = (connsByIp.get(ip) ?? 1) - 1;
-    if (count <= 0) connsByIp.delete(ip);
-    else connsByIp.set(ip, count);
+  function adjustConnections(ip: string, delta: 1 | -1): void {
+    for (const key of [ip, sitePrefix(ip)]) {
+      if (key === null) continue;
+      const count = (connsByIp.get(key) ?? 0) + delta;
+      if (count <= 0) connsByIp.delete(key);
+      else connsByIp.set(key, count);
+    }
+  }
+
+  function atConnectionLimit(ip: string): boolean {
+    const site = sitePrefix(ip);
+    return (
+      (connsByIp.get(ip) ?? 0) >= maxConnectionsPerIp ||
+      (site !== null && (connsByIp.get(site) ?? 0) >= maxConnectionsPerIp * SITE_FACTOR)
+    );
   }
 
   function broadcastWs(record: StoredAnnouncementRecord): void {
-    const payload = JSON.stringify({ type: "announcement", data: record });
+    const payload = JSON.stringify({ type: "announcement", epoch: store.epoch, data: record });
     const payloadBytes = Buffer.byteLength(payload, "utf8");
     for (const client of wsClients) {
       if (client.socket.readyState !== WebSocket.OPEN) continue;
@@ -448,7 +497,13 @@ export async function createAnnouncementRelay(
       const ip = normalizeClientIp(req.socket.remoteAddress, allowNonLoopback);
 
       if (req.method === "GET" && parsed.pathname === "/health") {
-        sendJson(res, 200, { ok: true, count: records.length, nextSeq }, corsOrigin);
+        sendJson(res, 200, {
+          ok: true,
+          count: store.count,
+          epoch: store.epoch,
+          oldestSeq: store.oldestSeq,
+          nextSeq: store.nextSeq,
+        }, corsOrigin);
         return;
       }
 
@@ -483,9 +538,20 @@ export async function createAnnouncementRelay(
           return;
         }
         const limit = Math.min(500, Math.max(1, limitNum));
-        const matches = records.filter((r) => r.seq > since).slice(0, limit);
+        const matches = store.list(since, limit);
         const nextSince = matches.length > 0 ? matches[matches.length - 1].seq : since;
-        sendJson(res, 200, { announcements: matches, nextSince }, corsOrigin);
+        sendJson(
+          res,
+          200,
+          {
+            announcements: matches,
+            nextSince,
+            epoch: store.epoch,
+            oldestSeq: store.oldestSeq,
+            nextSeq: store.nextSeq,
+          },
+          corsOrigin
+        );
         return;
       }
 
@@ -553,35 +619,10 @@ export async function createAnnouncementRelay(
           return;
         }
 
-        const dedupKey = `${validated.ephemeralPubKey}:${validated.outputIndex}`;
-        if (seenKeys.has(dedupKey)) {
-          sendJson(res, 409, { error: "Duplicate announcement (ephemeralPubKey + outputIndex)" }, corsOrigin);
+        const record = store.add(validated);
+        if (!record) {
+          sendJson(res, 409, { error: "Duplicate announcement" }, corsOrigin);
           return;
-        }
-
-        const record: StoredAnnouncementRecord = {
-          seq: nextSeq++,
-          createdAt: new Date().toISOString(),
-          v: 1,
-          ephemeralPubKey: validated.ephemeralPubKey,
-          viewTag: validated.viewTag,
-          outputIndex: validated.outputIndex,
-          ...(validated.encryptedMemo !== undefined
-            ? {
-                encryptedMemo: {
-                  iv: validated.encryptedMemo.iv,
-                  tag: validated.encryptedMemo.tag,
-                  ciphertext: validated.encryptedMemo.ciphertext,
-                },
-              }
-            : {}),
-        };
-
-        records.push(record);
-        seenKeys.add(dedupKey);
-        if (records.length > maxAnnouncements) {
-          const evicted = records.shift()!;
-          seenKeys.delete(`${evicted.ephemeralPubKey}:${evicted.outputIndex}`);
         }
 
         broadcastWs(record);
@@ -649,12 +690,18 @@ export async function createAnnouncementRelay(
         return;
       }
       const ip = normalizeClientIp(req.socket.remoteAddress, allowNonLoopback);
-      if ((connsByIp.get(ip) ?? 0) >= maxConnectionsPerIp) {
+      if (atConnectionLimit(ip)) {
         cb(false, 429, "Too many connections from IP");
         return;
       }
       cb(true);
     },
+  });
+
+  // ws re-emits HTTP server errors here; without a listener they would crash the process.
+  let listening = false;
+  wss.on("error", (err) => {
+    if (listening) console.error(`Announcement relay server error: ${err.message}`);
   });
 
   const heartbeatTimer = setInterval(() => {
@@ -677,14 +724,14 @@ export async function createAnnouncementRelay(
       return;
     }
     const ip = normalizeClientIp(req.socket.remoteAddress, allowNonLoopback);
-    if ((connsByIp.get(ip) ?? 0) >= maxConnectionsPerIp) {
+    if (atConnectionLimit(ip)) {
       socket.close(1008, "Too many connections from IP");
       return;
     }
 
     const client: WsClientState = { socket, ip, alive: true };
     wsClients.add(client);
-    connsByIp.set(ip, (connsByIp.get(ip) ?? 0) + 1);
+    adjustConnections(ip, 1);
 
     socket.on("pong", () => {
       client.alive = true;
@@ -698,17 +745,29 @@ export async function createAnnouncementRelay(
       if (cleaned) return;
       cleaned = true;
       wsClients.delete(client);
-      decrementIp(ip);
+      adjustConnections(ip, -1);
     };
     socket.on("close", cleanup);
     socket.on("error", cleanup);
   });
 
   await new Promise<void>((resolve, reject) => {
-    const onError = (err: Error) => reject(err);
+    const onError = (err: Error) => {
+      clearInterval(heartbeatTimer);
+      wss.close();
+      reject(err);
+    };
     server.once("error", onError);
     server.listen(port, host, () => {
       server.off("error", onError);
+      try {
+        store = new AnnouncementStore(maxAnnouncements, options.dataFile);
+      } catch (err) {
+        server.close();
+        onError(err as Error);
+        return;
+      }
+      listening = true;
       resolve();
     });
   });
@@ -732,6 +791,7 @@ export async function createAnnouncementRelay(
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
     },
   };
 }

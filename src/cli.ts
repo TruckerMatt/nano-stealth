@@ -16,7 +16,7 @@ import {
 } from "./stealth.js";
 import type { SignedNanoStateBlock } from "./types.js";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 const MAX_BLOCK_FILE_BYTES = 64 * 1024;
 
 interface ParsedFlags {
@@ -92,7 +92,9 @@ Commands:
   verify --block <file.json>
       Verify a signed Nano state block JSON file (max 64 KiB).
   relay [--host 127.0.0.1] [--port 8788] [--allow-non-loopback] [--allowed-origins a,b]
+        [--data-file announcements.jsonl] [--max-announcements 100000]
       Start a hardened non-custodial HTTP + WebSocket announcement bulletin board.
+      Without --data-file all announcements are lost when the relay stops.
       Set NANO_STEALTH_AUTH_TOKEN env var to require bearer authentication.
 
 Options:
@@ -229,7 +231,13 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "relay") {
-    const flags = parseFlags(args, ["--host", "--port", "--allowed-origins"], ["--allow-non-loopback"]);
+    const flags = parseFlags(args, [
+      "--host",
+      "--port",
+      "--allowed-origins",
+      "--data-file",
+      "--max-announcements",
+    ], ["--allow-non-loopback"]);
     const host = flags.values.get("--host") ?? "127.0.0.1";
     const port = parseIntValue(flags, "--port", 8788);
     if (port < 0 || port > 65535) {
@@ -247,7 +255,12 @@ async function main(): Promise<void> {
       allowNonLoopback,
       allowedOrigins,
       authToken,
+      dataFile: flags.values.get("--data-file"),
+      maxAnnouncements: parseIntValue(flags, "--max-announcements", 100_000),
     });
+    if (!flags.values.has("--data-file")) {
+      console.error("Warning: no --data-file given. Announcements are kept in memory and lost on exit.");
+    }
     console.log(`nano-stealth announcement relay listening on ${relay.url} (ws: ${relay.wsUrl})`);
     let shuttingDown = false;
     const shutdown = async () => {

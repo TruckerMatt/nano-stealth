@@ -129,7 +129,7 @@ describe("Stealth derivation, watch-only scanning & Nano L1 oracle", () => {
       })
     ).toThrow(StealthError);
 
-    // Tampered memo treated as false-positive tag collision (returns null)
+    // Tampered memo is reported without hiding the payment
     const derived = deriveStealthPayment({
       metaAddress: wallet.metaAddress,
       memo: "private-note",
@@ -143,14 +143,19 @@ describe("Stealth derivation, watch-only scanning & Nano L1 oracle", () => {
         ciphertext: ct.toString("base64"),
       },
     };
-    expect(scanStealthAnnouncement({ watchKey, announcement: tamperedAnn })).toBeNull();
+    const tamperedMatch = scanStealthAnnouncement({ watchKey, announcement: tamperedAnn });
+    expect(tamperedMatch?.oneTimeAddress).toBe(derived.oneTimeAddress);
+    expect(tamperedMatch?.memoError).toBe("AUTHENTICATION_FAILED");
+    expect(tamperedMatch?.memo).toBeUndefined();
 
-    // Non-matching outputIndex fails view/memo match
+    // A changed outputIndex derives a different address and fails memo authentication
+    const wrongIndex = {
+      watchKey,
+      announcement: { ...derived.announcement, outputIndex: 99 },
+    };
+    expect(scanStealthAnnouncement(wrongIndex)?.memoError).toBe("AUTHENTICATION_FAILED");
     expect(
-      scanStealthAnnouncement({
-        watchKey,
-        announcement: { ...derived.announcement, outputIndex: 99 },
-      })
+      scanStealthAnnouncement({ ...wrongIndex, expectedAddress: derived.oneTimeAddress })
     ).toBeNull();
 
     // Leading-zero balance and numeric balance rejected

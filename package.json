@@ -1,6 +1,6 @@
 {
   "name": "nano-stealth",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Non-custodial L1-compatible Reusable Stealth Payment Codes (nano_stealth1...) for Nano (XNO) — Ed25519-BLAKE2b-512 ECDH, 1-byte view tags, watch-only scanning, and encrypted memos",
   "license": "MIT",
   "repository": {

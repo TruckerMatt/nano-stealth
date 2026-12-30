@@ -277,6 +277,9 @@ export function toWatchOnlyKey(wallet: StealthWallet): WatchOnlyStealthKey {
 /**
  * Sender-side derivation: produces a fresh, unlinkable L1 Nano `nano_...`
  * one-time address plus the public `StealthAnnouncement` to publish.
+ *
+ * The receiver cannot find the payment without the announcement, and it cannot be derived again.
+ * Store it (exportPaymentBackup()) and publish it before sending funds.
  */
 export function deriveStealthPayment(params: {
   metaAddress: string;
@@ -295,10 +298,17 @@ export function deriveStealthPayment(params: {
       if (typeof memo !== "string") {
         throw new StealthError("INVALID_MEMO", "memo must be a UTF-8 string");
       }
-      ptBuf = Buffer.from(memo, "utf8");
-      if (ptBuf.length > MAX_MEMO_BYTES) {
+      if (memo.endsWith("\0")) {
+        throw new StealthError("INVALID_MEMO", "memo must not end with a NUL character");
+      }
+      const memoBytes = Buffer.from(memo, "utf8");
+      if (memoBytes.length > MAX_MEMO_BYTES) {
         throw new StealthError("INVALID_MEMO", `memo exceeds ${MAX_MEMO_BYTES} UTF-8 bytes`);
       }
+      // Pad to a fixed size so the ciphertext does not reveal the memo's length.
+      ptBuf = Buffer.alloc(MAX_MEMO_BYTES);
+      memoBytes.copy(ptBuf);
+      memoBytes.fill(0);
     }
 
     const decoded = decodeMetaAddress(metaAddress);
@@ -375,7 +385,8 @@ export function deriveStealthPayment(params: {
 /**
  * Receiver / watch-only scanner: checks the 1-byte view tag first for speed,
  * then derives the one-time address and decrypts any encrypted memo.
- * Returns `null` if the announcement does not belong to this key (or memo auth fails on tag collision).
+ * Returns `null` if the announcement does not belong to this key. A memo that fails authentication is
+ * reported as `memoError` and does not hide the match. A match alone is not proof of payment.
  */
 export function scanStealthAnnouncement(params: {
   watchKey: WatchOnlyStealthKey | StealthWallet;
@@ -422,6 +433,7 @@ export function scanStealthAnnouncement(params: {
     }
 
     let memo: string | undefined;
+    let memoFailed = false;
     if (parsed.encryptedMemo !== undefined) {
       memoKey = deriveMemoKey(QBytes, R_ephBytes, SBytes, BBytes, parsed.outputIndex);
       const iv = decodeStrictBase64(parsed.encryptedMemo.iv, "iv");
@@ -435,10 +447,12 @@ export function scanStealthAnnouncement(params: {
         ptUpdate = decipher.update(ct);
         ptFinal = decipher.final();
         pt = Buffer.concat([ptUpdate, ptFinal]);
-        memo = pt.toString("utf8");
+        let end = pt.length;
+        while (end > 0 && pt[end - 1] === 0) end--;
+        memo = pt.toString("utf8", 0, end);
       } catch {
-        // Treat GCM authentication failure as a false-positive 1-byte view tag collision.
-        return null;
+        // Either a tampered memo or a 1-byte view tag collision. Only the chain can tell which.
+        memoFailed = true;
       }
     }
 
@@ -449,6 +463,7 @@ export function scanStealthAnnouncement(params: {
       outputIndex: parsed.outputIndex,
       viewTag: parsed.viewTag,
       ...(memo !== undefined ? { memo } : {}),
+      ...(memoFailed ? { memoError: "AUTHENTICATION_FAILED" as const } : {}),
     };
   } finally {
     QBytes.fill(0);

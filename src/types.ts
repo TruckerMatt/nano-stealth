@@ -122,9 +122,12 @@ export interface StealthAnnouncement {
   readonly ephemeralPubKey: HexString;
   /** 1-byte BLAKE2b view tag (2 lowercase hex chars) for fast scanning rejection. */
   readonly viewTag: string;
-  /** Output index for multi-output payments sharing an ephemeral key (uint32). */
+  /**
+   * Sender-chosen uint32 mixed into the derivation (0 unless the sender numbers its payments).
+   * deriveStealthPayment() uses a fresh ephemeral key per call, so outputs never share one.
+   */
   readonly outputIndex: number;
-  /** Optional AES-256-GCM encrypted UTF-8 memo (<= 256 bytes plaintext). */
+  /** Optional AES-256-GCM encrypted UTF-8 memo (<= 256 bytes, zero-padded to 256 before encryption). */
   readonly encryptedMemo?: EncryptedStealthMemo;
 }
 
@@ -138,7 +141,13 @@ export interface DerivedStealthPayment {
   readonly announcement: StealthAnnouncement;
 }
 
-/** Match returned by scanStealthAnnouncement() for the receiver. */
+/**
+ * Match returned by scanStealthAnnouncement() for the receiver.
+ *
+ * A match is NOT proof of payment. Anyone can publish an announcement without sending anything, and
+ * about 1 in 256 unrelated announcements passes the view tag. Check that oneTimeAddress holds a
+ * confirmed receivable or balance of the expected amount before treating it as paid.
+ */
 export interface ScannedStealthMatch {
   readonly oneTimeAddress: string;
   readonly oneTimePublicKey: HexString;
@@ -146,13 +155,24 @@ export interface ScannedStealthMatch {
   readonly outputIndex: number;
   readonly viewTag: string;
   readonly memo?: string;
+  /**
+   * Set when a memo is attached but fails authentication: either the memo was altered or this is an
+   * unrelated announcement. The address is still derived correctly, so check it for funds.
+   */
+  readonly memoError?: "AUTHENTICATION_FAILED";
 }
 
 /** Derived one-time private signing material for spending from a stealth output. */
 export interface OneTimeSpendKey {
   readonly oneTimeAddress: string;
   readonly oneTimePublicKey: HexString;
-  /** One-time signing scalar x_ot = (s_spend + t) mod L (32B LE). */
+  /**
+   * One-time signing scalar x_ot = (s_spend + t) mod L (32B LE).
+   *
+   * DANGER: protect this like the wallet's spend key. Anyone who knows it and the tweak t recovers
+   * s_spend = x_ot - t, and with it every payment to the wallet. Holders of the scan key know t for all
+   * payments, and each sender knows t for its own. Never export or hand over a single one-time key.
+   */
   readonly spendScalar: StealthSecretValue;
   /** Deterministic Ed25519-BLAKE2b nonce seed derived for this output. */
   readonly nonceKey: StealthSecretValue;
@@ -190,5 +210,6 @@ export interface SignedNanoStateBlock extends UnsignedNanoStateBlock {
 /** Stored announcement record returned by the announcement relay. */
 export interface StoredAnnouncementRecord extends StealthAnnouncement {
   readonly seq: number;
+  /** Publication time rounded down to the hour. */
   readonly createdAt: string;
 }
