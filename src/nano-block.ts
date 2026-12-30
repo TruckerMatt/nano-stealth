@@ -280,11 +280,20 @@ export function createStealthSweepBlock(params: {
   previousBlock?: PrepareNanoStateBlockInput;
   /** Amount to send in raw (defaults to the entire balance). */
   amountRaw?: string;
+  /** Checksummed `nano_` or `xrb_` address. Raw hex keys and the burn address are refused. */
   destination: string;
   work?: string;
 }): SignedNanoStateBlock {
   if (typeof params.previous !== "string" || !HEX64_RE.test(params.previous) || params.previous === ZERO_HASH) {
     throw new StealthError("INVALID_PREVIOUS", "Sweep block requires a non-zero previous frontier hash");
+  }
+  const destinationKey =
+    typeof params.destination === "string" ? nanoAddressToPublicKey(params.destination) : null;
+  if (!destinationKey) {
+    throw new StealthError("INVALID_DESTINATION", "destination must be a valid nano_ or xrb_ address");
+  }
+  if (destinationKey.every((b) => b === 0)) {
+    throw new StealthError("INVALID_DESTINATION", "destination is the burn address: funds sent there are lost");
   }
   if (typeof params.currentBalanceRaw !== "string" || !UINT_RE.test(params.currentBalanceRaw)) {
     throw new StealthError("INVALID_BALANCE", "currentBalanceRaw must be a canonical integer string");

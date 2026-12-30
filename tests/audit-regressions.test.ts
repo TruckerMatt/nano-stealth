@@ -1,6 +1,9 @@
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { appendFileSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { buildSync } from "esbuild";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ClientRateLimiter, normalizeClientIp } from "../src/announcement-relay.js";
 import { AnnouncementStore } from "../src/announcement-store.js";
@@ -15,6 +18,8 @@ import {
   exportPaymentBackup,
   generateStealthWallet,
   importPaymentBackup,
+  prepareNanoStateBlock,
+  publicKeyToNanoAddress,
   scanStealthAnnouncement,
   type AnnouncementPage,
   type StealthAnnouncement,
@@ -133,25 +138,78 @@ describe("S1: announcements survive and losses are detected", () => {
     }
   });
 
-  it("drops a half-written last line, compacts, and refuses a corrupt file", () => {
+  it("drops a half-written last line, compacts, and refuses a corrupt file", async () => {
     const file = join(dir, "store.jsonl");
-    let store = new AnnouncementStore(3, file);
+    let store = await AnnouncementStore.open(3, file);
     const { epoch } = store;
     for (let i = 0; i < 5; i++) store.add(pay("x").announcement);
-    store.close();
+    await store.close();
     appendFileSync(file, '{"seq":6,"createdAt":"20');
 
-    store = new AnnouncementStore(3, file);
+    store = await AnnouncementStore.open(3, file);
     expect([store.epoch, store.oldestSeq, store.nextSeq]).toEqual([epoch, 3, 6]);
     expect(readFileSync(file, "utf8").trimEnd().split("\n")).toHaveLength(4);
     expect(store.add(pay().announcement)?.seq).toBe(6);
-    store.close();
+    await store.close();
 
     const lines = readFileSync(file, "utf8").split("\n");
     lines.splice(2, 1);
     writeFileSync(file, lines.join("\n"));
-    expect(codeOf(() => new AnnouncementStore(3, file))).toBe("CORRUPT_DATA_FILE");
+    // Twice: a failed start must release the lock and the file.
+    for (let i = 0; i < 2; i++) {
+      await expect(AnnouncementStore.open(3, file)).rejects.toMatchObject({ code: "CORRUPT_DATA_FILE" });
+    }
     expect(readFileSync(file, "utf8")).toBe(lines.join("\n"));
+  });
+
+  it("accepts a missing final newline, a byte order mark, and an empty file", async () => {
+    const file = join(dir, "edited.jsonl");
+    let store = await AnnouncementStore.open(10, file);
+    const { epoch } = store;
+    store.add(pay().announcement);
+    store.add(pay("last").announcement);
+    await store.close();
+    writeFileSync(file, `\uFEFF${readFileSync(file, "utf8").trimEnd()}`);
+    store = await AnnouncementStore.open(10, file);
+    expect([store.epoch, store.count, store.nextSeq]).toEqual([epoch, 2, 3]);
+    await store.close();
+
+    for (const empty of ["", "\uFEFF"]) {
+      writeFileSync(file, empty);
+      store = await AnnouncementStore.open(10, file);
+      expect([store.count, store.nextSeq]).toEqual([0, 1]);
+      expect(store.epoch).not.toBe(epoch);
+      await store.close();
+    }
+  });
+
+  it("loads without repeating curve checks, across read chunks, and keeps structural checks", async () => {
+    const file = join(dir, "big.jsonl");
+    const header = JSON.stringify({ format: "nano-stealth-announcements", v: 1, epoch: "ab".repeat(16) });
+    // y = 2 is not on the curve, so a full point check would reject every line.
+    const line = (seq: number, viewTag = "00") =>
+      JSON.stringify({
+        seq,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        v: 1,
+        ephemeralPubKey: "02".padEnd(64, "0"),
+        viewTag,
+        outputIndex: seq,
+      });
+    const lines = Array.from({ length: 12_000 }, (_, i) => line(i + 1));
+    writeFileSync(file, `${[header, ...lines].join("\n")}\n`);
+    const store = await AnnouncementStore.open(100_000, file);
+    expect([store.count, store.nextSeq]).toEqual([12_000, 12_001]);
+    expect(store.list(11_999, 5)).toMatchObject([{ seq: 12_000, outputIndex: 12_000 }]);
+    await store.close();
+    writeFileSync(file, `${header}\n${line(1, "XX")}\n`);
+    await expect(AnnouncementStore.open(10, file)).rejects.toMatchObject({ code: "CORRUPT_DATA_FILE" });
+  });
+
+  it("bounds maxAnnouncements", async () => {
+    await expect(
+      createAnnouncementRelay({ maxAnnouncements: 500_001 }).then((relay) => relay.close())
+    ).rejects.toMatchObject({ code: "INVALID_OPTION" });
   });
 
   it("restores a payment from the seed plus a sender or receiver backup", () => {
@@ -198,6 +256,29 @@ describe("S3: receive and partial send need a verified balance", () => {
       codeOf(() => createStealthReceiveBlock({ ...receive, previousBlock: open, currentBalanceRaw: "5" }))
     ).toBe("INVALID_BALANCE");
     expect(createStealthReceiveBlock({ ...receive, previousBlock: open }).balance).toBe("1001");
+  });
+
+  it("refuses a previous block of another account even when its hash matches", () => {
+    const foreign = prepareNanoStateBlock({ ...open, account: REP });
+    const params = { ...receive, previous: foreign.hash, previousBlock: foreign.block };
+    expect(codeOf(() => createStealthReceiveBlock(params))).toBe("PREVIOUS_BLOCK_MISMATCH");
+  });
+
+  it("sweeps only to a checksummed address that is not the burn address", () => {
+    const sweep = (destination: string) =>
+      createStealthSweepBlock({
+        oneTimeKey,
+        previous: open.hash,
+        representative: REP,
+        currentBalanceRaw: "1000",
+        destination,
+      });
+    const burn = publicKeyToNanoAddress("0".repeat(64));
+    const typo = `${REP.slice(0, -1)}${REP.endsWith("1") ? "3" : "1"}`;
+    for (const bad of ["AB".repeat(32), "0".repeat(64), burn, burn.replace("nano_", "xrb_"), typo, ""]) {
+      expect(codeOf(() => sweep(bad))).toBe("INVALID_DESTINATION");
+    }
+    expect(sweep(REP.replace("nano_", "xrb_")).link).toBe(sweep(REP).link);
   });
 
   it("does not send more than requested when the balance is understated", () => {
@@ -257,24 +338,21 @@ describe("S6: metadata", () => {
 });
 
 describe("S7/S8: relay lifecycle and limits", () => {
-  it("rejects instead of crashing when the port is in use", async () => {
+  it("rejects instead of crashing when the port is in use, and releases the data file", async () => {
     const dataFile = join(dir, "log.jsonl");
-    const first = await createAnnouncementRelay({ dataFile });
+    const first = await createAnnouncementRelay();
     try {
-      await expect(createAnnouncementRelay({ port: first.port, dataFile })).rejects.toMatchObject({
-        code: "EADDRINUSE",
-      });
-      // The failed start must not have replaced the running relay's file.
-      expect(await post(first.url, pay().announcement)).toBe(201);
-      expect(readFileSync(dataFile, "utf8").trimEnd().split("\n")).toHaveLength(2);
+      for (let i = 0; i < 2; i++) {
+        await expect(createAnnouncementRelay({ port: first.port, dataFile })).rejects.toMatchObject({
+          code: "EADDRINUSE",
+        });
+      }
     } finally {
       await first.close();
     }
-    writeFileSync(dataFile, "garbage\n");
-    await expect(createAnnouncementRelay({ dataFile })).rejects.toMatchObject({ code: "CORRUPT_DATA_FILE" });
   });
 
-  it("limits a client rotating through the /64s of one /48, and all clients together", () => {
+  it("limits a client rotating through the /64s of one /48", () => {
     const limiter = new ClientRateLimiter(10, 4096);
     const allowed = (prefix: string) =>
       Array.from({ length: 500 }, (_, i) =>
@@ -282,9 +360,83 @@ describe("S7/S8: relay lifecycle and limits", () => {
       ).filter(Boolean).length;
     expect(allowed("2001:db8:1")).toBeLessThanOrEqual(41);
     expect(allowed("2001:db8:2")).toBeGreaterThanOrEqual(40);
+  });
 
-    const capped = new ClientRateLimiter(10, 4096, 25);
-    const total = Array.from({ length: 100 }, (_, i) => capped.allow(`198.51.100.${i}`)).filter(Boolean);
-    expect(total.length).toBeLessThanOrEqual(26);
+  it("charges the shared budget only for new announcements", async () => {
+    const relay = await createAnnouncementRelay({ maxPostsPerMinTotal: 2 });
+    try {
+      const [a, b, c] = [pay().announcement, pay().announcement, pay().announcement];
+      const invalid = { ...a, ephemeralPubKey: "02".padEnd(64, "0") };
+      expect(await post(relay.url, a)).toBe(201);
+      for (let i = 0; i < 4; i++) {
+        expect(await post(relay.url, invalid)).toBe(400);
+        expect(await post(relay.url, a)).toBe(409);
+      }
+      expect(await post(relay.url, b)).toBe(201);
+      expect(await post(relay.url, c)).toBe(429);
+    } finally {
+      await relay.close();
+    }
+  });
+});
+
+describe("Data file lock", () => {
+  it("refuses a second relay on the same file until the first one closes", async () => {
+    const dataFile = join(dir, "log.jsonl");
+    const first = await createAnnouncementRelay({ dataFile });
+    const sameFile = join(dir, ".", "sub", "..", "log.jsonl");
+    try {
+      await expect(createAnnouncementRelay({ dataFile: sameFile })).rejects.toMatchObject({
+        code: "DATA_FILE_LOCKED",
+      });
+      expect(await post(first.url, pay().announcement)).toBe(201);
+      expect(readFileSync(dataFile, "utf8").trimEnd().split("\n")).toHaveLength(2);
+    } finally {
+      await first.close();
+    }
+    const second = await createAnnouncementRelay({ dataFile });
+    expect((await page(second.url, 0)).announcements).toHaveLength(1);
+    await second.close();
+  });
+
+  it("is held against another process and freed when that process is killed", async () => {
+    const file = join(dir, "crash.jsonl");
+    const bundle = buildSync({
+      stdin: {
+        contents: `import { AnnouncementStore } from "./src/announcement-store.ts";
+          await AnnouncementStore.open(10, ${JSON.stringify(file)});
+          console.log("locked");
+          setInterval(() => {}, 1000);`,
+        resolveDir: process.cwd(),
+      },
+      bundle: true,
+      write: false,
+      format: "esm",
+      platform: "node",
+      packages: "external",
+    }).outputFiles[0].text;
+    const child = spawn(process.execPath, ["--input-type=module", "-"], { stdio: ["pipe", "pipe", "inherit"] });
+    try {
+      child.stdin.end(bundle);
+      await once(child.stdout, "data");
+      await expect(AnnouncementStore.open(10, file)).rejects.toMatchObject({ code: "DATA_FILE_LOCKED" });
+    } finally {
+      child.kill("SIGKILL");
+      await once(child, "exit");
+    }
+    const store = await AnnouncementStore.open(10, file);
+    await store.close();
+  });
+
+  it("does not acknowledge writes to a file that was moved away", async () => {
+    const file = join(dir, "moved.jsonl");
+    const store = await AnnouncementStore.open(10, file);
+    store.add(pay().announcement);
+    renameSync(file, `${file}.old`);
+    expect(codeOf(() => store.add(pay().announcement))).toBe("DATA_FILE_REPLACED");
+    writeFileSync(file, "other");
+    expect(codeOf(() => store.add(pay().announcement))).toBe("DATA_FILE_REPLACED");
+    expect(store.nextSeq).toBe(2);
+    await store.close();
   });
 });

@@ -41,6 +41,7 @@ import {
   type WatchOnlyStealthKey,
 } from "./types.js";
 
+const POINT_HEX_RE = /^[0-9a-fA-F]{64}$/;
 const VIEW_TAG_RE = /^[0-9a-f]{2}$/;
 const STRICT_B64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const MAX_MEMO_BYTES = 256;
@@ -116,12 +117,11 @@ export function validateEncryptedMemoShape(memo: unknown): EncryptedStealthMemo 
   };
 }
 
-/** Validates a StealthAnnouncement structure strictly (canonical point, viewTag, outputIndex, optional memo). */
-export function validateAnnouncement(announcement: unknown): {
-  parsed: StealthAnnouncement;
-  R_ephPoint: EdPoint;
-  R_ephBytes: Uint8Array;
-} {
+/**
+ * Checks everything about an announcement except that ephemeralPubKey is a valid curve point, which is
+ * far slower. Only for announcements that passed validateAnnouncement() before.
+ */
+export function parseAnnouncementFields(announcement: unknown): StealthAnnouncement {
   if (!announcement || typeof announcement !== "object" || Array.isArray(announcement)) {
     throw new StealthError("INVALID_ANNOUNCEMENT", "Announcement must be an object");
   }
@@ -129,13 +129,9 @@ export function validateAnnouncement(announcement: unknown): {
   if (a.v !== 1) {
     throw new StealthError("INVALID_ANNOUNCEMENT", "Unsupported announcement version (expected 1)");
   }
-  if (typeof a.ephemeralPubKey !== "string") {
-    throw new StealthError("INVALID_ANNOUNCEMENT", "ephemeralPubKey must be a hex string");
+  if (typeof a.ephemeralPubKey !== "string" || !POINT_HEX_RE.test(a.ephemeralPubKey)) {
+    throw new StealthError("INVALID_ANNOUNCEMENT", "ephemeralPubKey must be a 64-character hex string");
   }
-  const R_ephPoint = decodePointStrict(a.ephemeralPubKey);
-  const R_ephBytes = encodePoint(R_ephPoint);
-  const canonicalEphHex = bytesToHex(R_ephBytes, false);
-
   if (typeof a.viewTag !== "string" || !VIEW_TAG_RE.test(a.viewTag)) {
     throw new StealthError(
       "INVALID_ANNOUNCEMENT",
@@ -161,16 +157,23 @@ export function validateAnnouncement(announcement: unknown): {
   }
 
   return {
-    parsed: {
-      v: 1,
-      ephemeralPubKey: canonicalEphHex,
-      viewTag: a.viewTag,
-      outputIndex,
-      ...(encryptedMemo !== undefined ? { encryptedMemo } : {}),
-    },
-    R_ephPoint,
-    R_ephBytes,
+    v: 1,
+    ephemeralPubKey: a.ephemeralPubKey.toLowerCase(),
+    viewTag: a.viewTag,
+    outputIndex,
+    ...(encryptedMemo !== undefined ? { encryptedMemo } : {}),
   };
+}
+
+/** Validates a StealthAnnouncement structure strictly (canonical point, viewTag, outputIndex, optional memo). */
+export function validateAnnouncement(announcement: unknown): {
+  parsed: StealthAnnouncement;
+  R_ephPoint: EdPoint;
+  R_ephBytes: Uint8Array;
+} {
+  const parsed = parseAnnouncementFields(announcement);
+  const R_ephPoint = decodePointStrict(parsed.ephemeralPubKey);
+  return { parsed, R_ephPoint, R_ephBytes: encodePoint(R_ephPoint) };
 }
 
 /** Encodes scan & spend public keys into a `nano_stealth1...` Bech32m meta-address. */

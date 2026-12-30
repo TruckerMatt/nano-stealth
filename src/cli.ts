@@ -92,7 +92,7 @@ Commands:
   verify --block <file.json>
       Verify a signed Nano state block JSON file (max 64 KiB).
   relay [--host 127.0.0.1] [--port 8788] [--allow-non-loopback] [--allowed-origins a,b]
-        [--data-file announcements.jsonl] [--max-announcements 100000]
+        [--data-file announcements.jsonl] [--max-announcements 100000 (max 500000)]
       Start a hardened non-custodial HTTP + WebSocket announcement bulletin board.
       Without --data-file all announcements are lost when the relay stops.
       Set NANO_STEALTH_AUTH_TOKEN env var to require bearer authentication.

@@ -2,24 +2,35 @@
 //
 // File format: JSON lines. The first line is a header holding the epoch, every further line one record.
 // Records are fsynced before the relay acknowledges them, so an incomplete last line was never acknowledged.
+// Records are fully validated before they are written; loading repeats only the cheap structural checks.
 
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  fstatSync,
   fsyncSync,
   ftruncateSync,
   openSync,
-  readFileSync,
+  readSync,
+  realpathSync,
   renameSync,
+  statSync,
+  unlinkSync,
   writeSync,
 } from "node:fs";
-import { dirname } from "node:path";
-import { validateAnnouncement } from "./stealth.js";
+import { basename, dirname, join } from "node:path";
+import { acquireDataFileLock } from "./data-file-lock.js";
+import { parseAnnouncementFields } from "./stealth.js";
 import { StealthError, type StealthAnnouncement, type StoredAnnouncementRecord } from "./types.js";
 
 const FILE_FORMAT = "nano-stealth-announcements";
 const EPOCH_RE = /^[0-9a-f]{32}$/;
+const READ_CHUNK_BYTES = 1024 * 1024;
+/** Far above the longest record (about 750 bytes). */
+const MAX_LINE_BYTES = 64 * 1024;
+/** Everything stored is also held in memory. */
+export const MAX_ANNOUNCEMENTS_LIMIT = 500_000;
 
 function contentKey(a: StealthAnnouncement): string {
   const m = a.encryptedMemo;
@@ -59,11 +70,42 @@ function syncDirectory(path: string): void {
   }
 }
 
+/** Yields the lines of a file without loading it whole. `complete` is false for an unterminated last line. */
+function* readLines(path: string): Generator<{ text: string; complete: boolean }> {
+  const fd = openSync(path, "r");
+  try {
+    const chunk = Buffer.alloc(READ_CHUNK_BYTES);
+    let rest: Buffer = Buffer.alloc(0);
+    let n: number;
+    while ((n = readSync(fd, chunk, 0, chunk.length, null)) > 0) {
+      let data = Buffer.concat([rest, chunk.subarray(0, n)]);
+      let newline: number;
+      while ((newline = data.indexOf(0x0a)) !== -1) {
+        yield { text: data.toString("utf8", 0, newline), complete: true };
+        data = data.subarray(newline + 1);
+      }
+      if (data.length > MAX_LINE_BYTES) {
+        throw new StealthError("CORRUPT_DATA_FILE", `Announcement data file ${path} has an overlong line`);
+      }
+      rest = data;
+    }
+    if (rest.length > 0) yield { text: rest.toString("utf8"), complete: false };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Follows symlinks, so that every way of naming the file leads to the same lock and rename target. */
+function resolveDataFile(path: string): string {
+  return existsSync(path) ? realpathSync(path) : join(realpathSync(dirname(path)), basename(path));
+}
+
 export class AnnouncementStore {
   /** Changes whenever sequence numbers restart, which tells clients to rescan from 0. */
-  readonly epoch: string;
+  epoch: string = randomBytes(16).toString("hex");
   readonly #max: number;
-  readonly #path: string | undefined;
+  #path: string | undefined;
+  #releaseLock: (() => Promise<void>) | undefined;
   readonly #records: StoredAnnouncementRecord[] = [];
   readonly #seen = new Set<string>();
   #nextSeq = 1;
@@ -71,13 +113,31 @@ export class AnnouncementStore {
   #fileSize = 0;
   #linesInFile = 0;
 
-  constructor(maxAnnouncements: number, dataFile?: string) {
+  /** Creates a memory-only store. Use open() for a durable one. */
+  constructor(maxAnnouncements: number) {
+    if (!Number.isInteger(maxAnnouncements) || maxAnnouncements < 1 || maxAnnouncements > MAX_ANNOUNCEMENTS_LIMIT) {
+      throw new StealthError(
+        "INVALID_OPTION",
+        `maxAnnouncements must be an integer from 1 to ${MAX_ANNOUNCEMENTS_LIMIT}`
+      );
+    }
     this.#max = maxAnnouncements;
-    this.#path = dataFile;
-    let epoch: string | undefined;
-    if (dataFile !== undefined && existsSync(dataFile)) epoch = this.#load(dataFile);
-    this.epoch = epoch ?? randomBytes(16).toString("hex");
-    if (dataFile !== undefined) this.#rewrite();
+  }
+
+  /** Opens a durable store. Only one process can have a data file open; others get DATA_FILE_LOCKED. */
+  static async open(maxAnnouncements: number, dataFile: string): Promise<AnnouncementStore> {
+    const store = new AnnouncementStore(maxAnnouncements);
+    const path = resolveDataFile(dataFile);
+    store.#releaseLock = await acquireDataFileLock(path);
+    try {
+      store.#path = path;
+      if (existsSync(path)) store.#load(path);
+      store.#rewrite();
+      return store;
+    } catch (err) {
+      await store.close();
+      throw err;
+    }
   }
 
   get count(): number {
@@ -99,9 +159,15 @@ export class AnnouncementStore {
     return this.#records.slice(start, start + limit);
   }
 
+  /** True if an identical announcement is stored. */
+  has(announcement: StealthAnnouncement): boolean {
+    return this.#seen.has(contentKey(announcement));
+  }
+
   /**
-   * Stores an announcement, or returns null if an identical one is already stored. Only exact copies
-   * are duplicates: a tampered copy posted first must not block the genuine announcement.
+   * Stores an announcement that passed validateAnnouncement(), or returns null if an identical one is
+   * already stored. Only exact copies are duplicates: a tampered copy posted first must not block the
+   * genuine announcement.
    */
   add(announcement: StealthAnnouncement): StoredAnnouncementRecord | null {
     const key = contentKey(announcement);
@@ -129,9 +195,30 @@ export class AnnouncementStore {
     return record;
   }
 
-  close(): void {
+  async close(): Promise<void> {
+    this.#closeFile();
+    const release = this.#releaseLock;
+    this.#releaseLock = undefined;
+    await release?.();
+  }
+
+  #closeFile(): void {
     if (this.#fd !== undefined) closeSync(this.#fd);
     this.#fd = undefined;
+  }
+
+  /** The lock cannot cover everything (other machines or containers), so never write to a replaced file. */
+  #assertFileNotReplaced(): void {
+    const open = fstatSync(this.#fd!, { bigint: true });
+    let current: typeof open | undefined;
+    try {
+      current = statSync(this.#path!, { bigint: true });
+    } catch {
+      // Reported below.
+    }
+    if (!current || current.ino !== open.ino || current.dev !== open.dev) {
+      throw new StealthError("DATA_FILE_REPLACED", "Announcement data file was moved, deleted, or replaced");
+    }
   }
 
   #insert(record: StoredAnnouncementRecord, key: string): void {
@@ -144,6 +231,7 @@ export class AnnouncementStore {
   #append(record: StoredAnnouncementRecord): void {
     if (this.#path === undefined) return;
     if (this.#fd === undefined) throw new StealthError("STORAGE_CLOSED", "Announcement storage is not open");
+    this.#assertFileNotReplaced();
     let end: number;
     try {
       end = writeAt(this.#fd, `${JSON.stringify(record)}\n`, this.#fileSize);
@@ -157,78 +245,85 @@ export class AnnouncementStore {
     this.#linesInFile++;
   }
 
-  #load(path: string): string {
-    const text = readFileSync(path, "utf8");
-    const lines = text.split("\n");
-    lines.pop(); // Empty after a final newline, otherwise an unacknowledged partial line.
+  #load(path: string): void {
     const corrupt = (line: number) =>
       new StealthError("CORRUPT_DATA_FILE", `Announcement data file ${path} is corrupt at line ${line}`);
-    const parse = (index: number): Record<string, unknown> => {
+    let lineNumber = 0;
+    for (const { text, complete } of readLines(path)) {
+      lineNumber++;
+      const line = lineNumber === 1 ? text.replace(/^\uFEFF/, "") : text;
+      if (lineNumber === 1 && line === "" && !complete) return; // Nothing but a byte order mark.
+      let raw: Record<string, unknown>;
       try {
-        const value: unknown = JSON.parse(lines[index]);
-        if (value && typeof value === "object") return value as Record<string, unknown>;
+        raw = JSON.parse(line);
       } catch {
-        // Reported below.
+        // A crash can leave an unacknowledged partial record at the end, but nothing else.
+        if (!complete && lineNumber > 1) return;
+        throw corrupt(lineNumber);
       }
-      throw corrupt(index + 1);
-    };
+      if (!raw || typeof raw !== "object") throw corrupt(lineNumber);
 
-    if (lines.length === 0) throw corrupt(1);
-    const header = parse(0);
-    if (
-      header.format !== FILE_FORMAT ||
-      header.v !== 1 ||
-      typeof header.epoch !== "string" ||
-      !EPOCH_RE.test(header.epoch)
-    ) {
-      throw corrupt(1);
-    }
-    for (let i = 1; i < lines.length; i++) {
-      const raw = parse(i);
+      if (lineNumber === 1) {
+        const { format, v, epoch } = raw;
+        if (format !== FILE_FORMAT || v !== 1 || typeof epoch !== "string" || !EPOCH_RE.test(epoch)) {
+          throw corrupt(lineNumber);
+        }
+        this.epoch = epoch;
+        continue;
+      }
       const { seq, createdAt } = raw;
       if (
         typeof seq !== "number" ||
         !Number.isSafeInteger(seq) ||
         seq < 1 ||
-        (i > 1 && seq !== this.#nextSeq) ||
+        (lineNumber > 2 && seq !== this.#nextSeq) ||
         typeof createdAt !== "string"
       ) {
-        throw corrupt(i + 1);
+        throw corrupt(lineNumber);
       }
       let parsed: StealthAnnouncement;
       try {
-        parsed = validateAnnouncement(raw).parsed;
+        parsed = parseAnnouncementFields(raw);
       } catch {
-        throw corrupt(i + 1);
+        throw corrupt(lineNumber);
       }
       this.#insert({ seq, createdAt, ...parsed }, contentKey(parsed));
     }
-    return header.epoch;
   }
 
   /** Atomically replaces the file with the header and the retained records, then reopens it. */
   #rewrite(): void {
     const path = this.#path!;
     const tmp = `${path}.tmp`;
-    const out = openSync(tmp, "w", 0o600);
     let size = 0;
     try {
-      size = writeAt(out, `${JSON.stringify({ format: FILE_FORMAT, v: 1, epoch: this.epoch })}\n`, size);
-      for (const r of this.#records) size = writeAt(out, `${JSON.stringify(r)}\n`, size);
-      fsyncSync(out);
-    } finally {
-      closeSync(out);
+      const out = openSync(tmp, "w", 0o600);
+      try {
+        size = writeAt(out, `${JSON.stringify({ format: FILE_FORMAT, v: 1, epoch: this.epoch })}\n`, size);
+        for (const r of this.#records) size = writeAt(out, `${JSON.stringify(r)}\n`, size);
+        fsyncSync(out);
+      } finally {
+        closeSync(out);
+      }
+      if (this.#fd !== undefined) this.#assertFileNotReplaced();
+    } catch (err) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // It may not exist.
+      }
+      throw err;
     }
-    this.close();
-    let replaced = false;
+    this.#closeFile();
     try {
       renameSync(tmp, path);
-      replaced = true;
-      syncDirectory(path);
-    } finally {
-      // After a failed rename keep appending to the old file, if there is one.
-      if (replaced || existsSync(path)) this.#fd = openSync(path, "r+");
+    } catch (err) {
+      // Keep appending to the old file, if there is one. Its size and line count are unchanged.
+      if (existsSync(path)) this.#fd = openSync(path, "r+");
+      throw err;
     }
+    syncDirectory(path);
+    this.#fd = openSync(path, "r+");
     this.#fileSize = size;
     this.#linesInFile = this.#records.length + 1;
   }
