@@ -489,9 +489,9 @@ describe("Data file lock", () => {
       expect(await health()).toEqual([200, true]);
       renameSync(dataFile, `${dataFile}.old`);
       expect(await post(relay.url, pay().announcement)).toBe(500);
-      expect(await health()).toEqual([503, false]);
+      expect(await health()).toEqual([200, false]);
       renameSync(`${dataFile}.old`, dataFile);
-      expect(await health()).toEqual([503, false]);
+      expect(await health()).toEqual([200, false]);
       expect(await post(relay.url, pay().announcement)).toBe(201);
       expect(await health()).toEqual([200, true]);
     } finally {

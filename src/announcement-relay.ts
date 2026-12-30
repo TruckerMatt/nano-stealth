@@ -496,7 +496,8 @@ export async function createAnnouncementRelay(
       const ip = normalizeClientIp(req.socket.remoteAddress, allowNonLoopback);
 
       if (req.method === "GET" && parsed.pathname === "/health") {
-        sendJson(res, store.healthy ? 200 : 503, {
+        // Always 200: a load balancer that stopped sending posts would block the write that clears this.
+        sendJson(res, 200, {
           ok: store.healthy,
           count: store.count,
           epoch: store.epoch,
