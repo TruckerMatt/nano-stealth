@@ -117,7 +117,7 @@ for (;;) {
 
 `GET /announcements` and `/health` return `epoch`, `oldestSeq`, and `nextSeq`; WebSocket events carry `epoch`. The check finds restarts and evictions of an honest relay. A dishonest relay can still withhold announcements, so publish to more than one or deliver them directly. The same payment can appear more than once, for example with an altered memo; prefer the copy without `memoError`.
 
-Relay operators: use one data file per process. If you restore an older copy of the file, replace the `epoch` value in its first line with 32 new random hex digits so clients rescan. Behind a reverse proxy all clients share one address and therefore one rate limit, so limit clients at the proxy.
+Relay operators: the data file is locked while a relay runs, and a crash releases the lock. The lock works within one machine (on Linux, one network namespace), so do not share the file between machines or containers. If another program moves or replaces the file, the running relay stops accepting announcements. If you restore an older copy of the file, replace the `epoch` value in its first line with 32 new random hex digits so clients rescan. Behind a reverse proxy all clients share one address and therefore one rate limit, so limit clients at the proxy.
 
 ## Never Share a One-Time Key
 
@@ -132,9 +132,10 @@ Relay operators: use one data file per process. If you restore an older copy of 
 ## Upgrading from 0.1.0
 
 - `createStealthReceiveBlock()` requires `previousBlock` when `previous` is non-zero, and `createStealthSweepBlock()` requires it with `amountRaw`.
+- `createStealthSweepBlock()` accepts only a checksummed `nano_` or `xrb_` destination, not raw hex, and refuses the burn address.
 - `scanStealthAnnouncement()` returns a match with `memoError` where it used to return `null` for a memo that fails authentication.
 - Memos are zero-padded to 256 bytes before encryption. The announcement format is unchanged, but 0.1.0 receivers see trailing NUL characters. A memo must not end with NUL.
-- The relay keeps 100,000 announcements by default (was 10,000), rounds `createdAt` down to the hour, treats only exact copies as duplicates, and accepts at most 600 posts per minute in total (`maxPostsPerMinTotal`).
+- The relay keeps 100,000 announcements by default (was 10,000) and at most 500,000, rounds `createdAt` down to the hour, treats only exact copies as duplicates, and accepts at most 600 new announcements per minute in total (`maxPostsPerMinTotal`).
 - Payment codes, one-time addresses, keys, and signatures are unchanged.
 
 ## Specification

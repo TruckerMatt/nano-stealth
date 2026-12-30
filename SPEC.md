@@ -61,9 +61,9 @@ $r$ MUST be fresh for every payment. `outputIndex` is an extra derivation input 
 ### 4.4 Announcement Relay
 - The relay assigns contiguous sequence numbers within an `epoch` (128-bit random hex). The epoch changes whenever numbering restarts.
 - `GET /announcements?since&limit` returns `{ announcements, nextSince, epoch, oldestSeq, nextSeq }`. A client whose stored epoch differs, or whose cursor is not below `nextSeq`, MUST rescan from 0. If `oldestSeq > since + 1`, announcements were dropped before the client read them.
-- With a data file, a record is on disk before the relay answers 201. Storage stays bounded and the oldest records are dropped first.
+- With a data file, a record is on disk before the relay answers 201, and only one process may use the file at a time. Storage stays bounded and the oldest records are dropped first.
 - Only exact copies are duplicates. Announcements are not authenticated, so a relay MUST NOT let one copy block a different one with the same `ephemeralPubKey` and `outputIndex`. A copy with its memo removed is indistinguishable from a payment without a memo.
-- IPv6 clients are limited per /64 and per /48, and posts also in total. A distributed attacker can still use up the total or flush old records.
+- IPv6 clients are limited per /64 and per /48, and new announcements also in total. Rejected posts do not count towards the total. A distributed attacker can still use up the total or flush old records.
 
 ## 5. Operational Security and Privacy Notes
 
