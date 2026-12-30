@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -45,6 +45,37 @@ it("removes a partly written record after a failed write or flush", async () => 
     expect(reopened.count).toBe(2);
     await reopened.close();
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("does not overwrite a file that replaced the log just before compaction", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nano-stealth-test-"));
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const file = join(dir, "log.jsonl");
+    const store = await AnnouncementStore.open(1, file);
+    const base = announcement();
+    vi.mocked(fs.fsyncSync).mockImplementation(() => {}); // Speed only.
+    for (let i = 0; i < 1000; i++) store.add({ ...base, outputIndex: i });
+
+    // The next record triggers compaction: the first flush is the record, the second the new file.
+    vi.mocked(fs.fsyncSync)
+      .mockImplementationOnce(() => {})
+      .mockImplementationOnce(() => {
+        renameSync(file, `${file}.old`);
+        writeFileSync(file, "other");
+      });
+    expect(store.add({ ...base, outputIndex: 1000 })?.seq).toBe(1001);
+    expect(logged).toHaveBeenCalledWith(expect.stringContaining("replaced"));
+    expect(readFileSync(file, "utf8")).toBe("other");
+    expect(existsSync(`${file}.tmp`)).toBe(false);
+    expect(store.healthy).toBe(false);
+    expect(() => store.add({ ...base, outputIndex: 1001 })).toThrow("replaced");
+    await store.close();
+  } finally {
+    vi.mocked(fs.fsyncSync).mockReset();
+    logged.mockRestore();
     rmSync(dir, { recursive: true, force: true });
   }
 });

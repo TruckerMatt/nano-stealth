@@ -496,8 +496,8 @@ export async function createAnnouncementRelay(
       const ip = normalizeClientIp(req.socket.remoteAddress, allowNonLoopback);
 
       if (req.method === "GET" && parsed.pathname === "/health") {
-        sendJson(res, 200, {
-          ok: true,
+        sendJson(res, store.healthy ? 200 : 503, {
+          ok: store.healthy,
           count: store.count,
           epoch: store.epoch,
           oldestSeq: store.oldestSeq,

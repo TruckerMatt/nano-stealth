@@ -11,6 +11,7 @@ import {
   fstatSync,
   fsyncSync,
   ftruncateSync,
+  lstatSync,
   openSync,
   readSync,
   realpathSync,
@@ -97,7 +98,15 @@ function* readLines(path: string): Generator<{ text: string; complete: boolean }
 
 /** Follows symlinks, so that every way of naming the file leads to the same lock and rename target. */
 function resolveDataFile(path: string): string {
-  return existsSync(path) ? realpathSync(path) : join(realpathSync(dirname(path)), basename(path));
+  try {
+    return realpathSync(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  if (lstatSync(path, { throwIfNoEntry: false })) {
+    throw new StealthError("DANGLING_DATA_FILE_LINK", `Announcement data file ${path} links to a missing file`);
+  }
+  return join(realpathSync(dirname(path)), basename(path));
 }
 
 export class AnnouncementStore {
@@ -112,6 +121,7 @@ export class AnnouncementStore {
   #fd: number | undefined;
   #fileSize = 0;
   #linesInFile = 0;
+  #healthy = true;
 
   /** Creates a memory-only store. Use open() for a durable one. */
   constructor(maxAnnouncements: number) {
@@ -148,6 +158,11 @@ export class AnnouncementStore {
     return this.#nextSeq;
   }
 
+  /** False after a storage failure, until a write succeeds again. */
+  get healthy(): boolean {
+    return this.#healthy;
+  }
+
   /** Oldest sequence number still available (equals nextSeq when nothing is stored). */
   get oldestSeq(): number {
     return this.#records.length > 0 ? this.#records[0].seq : this.#nextSeq;
@@ -182,13 +197,17 @@ export class AnnouncementStore {
       outputIndex: announcement.outputIndex,
       ...(m !== undefined ? { encryptedMemo: { iv: m.iv, tag: m.tag, ciphertext: m.ciphertext } } : {}),
     };
+    this.#healthy = false;
     this.#append(record);
+    this.#healthy = true;
     this.#insert(record, key);
+    if (this.#records.length > this.#max) this.#seen.delete(contentKey(this.#records.shift()!));
     if (this.#path !== undefined && this.#linesInFile >= 2 * this.#max + 1000) {
       try {
         this.#rewrite();
       } catch (err) {
         // The record itself is already stored; compaction is tried again on the next one.
+        this.#healthy = false;
         console.error(`Announcement log compaction failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
@@ -225,7 +244,6 @@ export class AnnouncementStore {
     this.#records.push(record);
     this.#seen.add(key);
     this.#nextSeq = record.seq + 1;
-    if (this.#records.length > this.#max) this.#seen.delete(contentKey(this.#records.shift()!));
   }
 
   #append(record: StoredAnnouncementRecord): void {
@@ -249,6 +267,7 @@ export class AnnouncementStore {
     const corrupt = (line: number) =>
       new StealthError("CORRUPT_DATA_FILE", `Announcement data file ${path} is corrupt at line ${line}`);
     let lineNumber = 0;
+    let evicted = 0; // Removed in one go at the end: shifting a large array per record is slow.
     for (const { text, complete } of readLines(path)) {
       lineNumber++;
       const line = lineNumber === 1 ? text.replace(/^\uFEFF/, "") : text;
@@ -258,7 +277,7 @@ export class AnnouncementStore {
         raw = JSON.parse(line);
       } catch {
         // A crash can leave an unacknowledged partial record at the end, but nothing else.
-        if (!complete && lineNumber > 1) return;
+        if (!complete && lineNumber > 1) break;
         throw corrupt(lineNumber);
       }
       if (!raw || typeof raw !== "object") throw corrupt(lineNumber);
@@ -288,7 +307,9 @@ export class AnnouncementStore {
         throw corrupt(lineNumber);
       }
       this.#insert({ seq, createdAt, ...parsed }, contentKey(parsed));
+      if (this.#records.length - evicted > this.#max) this.#seen.delete(contentKey(this.#records[evicted++]));
     }
+    this.#records.splice(0, evicted);
   }
 
   /** Atomically replaces the file with the header and the retained records, then reopens it. */

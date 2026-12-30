@@ -100,7 +100,13 @@ To receive again on an address that is already open, pass `previous` and `previo
 ### Reading a Relay
 
 ```ts
-import { checkAnnouncementPage, type AnnouncementCursor } from "nano-stealth";
+import {
+  StealthError,
+  checkAnnouncementPage,
+  scanStealthAnnouncement,
+  validateAnnouncement,
+  type AnnouncementCursor,
+} from "nano-stealth";
 
 let cursor: AnnouncementCursor | null = null; // load the stored cursor for this relay
 for (;;) {
@@ -110,14 +116,26 @@ for (;;) {
   cursor = result.cursor;
   if (result.status === "reset") continue; // the relay's log restarted: rescan from the beginning
   if (result.status === "gap") console.warn("Announcements were dropped unread", result.missed);
-  // scan page.announcements, back up the matches, then store the cursor
+  for (const announcement of page.announcements) {
+    try {
+      validateAnnouncement(announcement);
+    } catch (err) {
+      if (!(err instanceof StealthError)) throw err;
+      console.warn(`Skipping damaged announcement ${announcement.seq}: ${err.code}`);
+      continue; // one bad record must not stop the scan for good
+    }
+    // Outside the try block: an error here is a problem with your key, not with the record.
+    const match = scanStealthAnnouncement({ watchKey, announcement });
+    if (match) await backUpMatch(match, announcement); // your code
+  }
+  // now store the cursor
   if (page.announcements.length === 0) break;
 }
 ```
 
-`GET /announcements` and `/health` return `epoch`, `oldestSeq`, and `nextSeq`; WebSocket events carry `epoch`. The check finds restarts and evictions of an honest relay. A dishonest relay can still withhold announcements, so publish to more than one or deliver them directly. The same payment can appear more than once, for example with an altered memo; prefer the copy without `memoError`.
+`GET /announcements` and `/health` return `epoch`, `oldestSeq`, and `nextSeq`; WebSocket events carry `epoch`. After a storage failure `/health` answers 503 with `ok: false` until a write succeeds. The check finds restarts and evictions of an honest relay. A dishonest relay can still withhold announcements, so publish to more than one or deliver them directly. The same payment can appear more than once, for example with an altered memo; prefer the copy without `memoError`.
 
-Relay operators: the data file is locked while a relay runs, and a crash releases the lock. The lock works within one machine (on Linux, one network namespace), so do not share the file between machines or containers. If another program moves or replaces the file, the running relay stops accepting announcements. If you restore an older copy of the file, replace the `epoch` value in its first line with 32 new random hex digits so clients rescan. Behind a reverse proxy all clients share one address and therefore one rate limit, so limit clients at the proxy.
+Relay operators: the data file is locked while a relay runs, and a crash releases the lock. The lock works within one machine (on Linux, one network namespace), so do not share the file between machines or containers. A symlink to a missing file is refused. If another program moves or replaces the file, the running relay stops accepting announcements. If you restore an older copy of the file, replace the `epoch` value in its first line with 32 new random hex digits so clients rescan. Behind a reverse proxy all clients share one address and therefore one rate limit, so limit clients at the proxy.
 
 ## Never Share a One-Time Key
 

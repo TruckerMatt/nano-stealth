@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { appendFileSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildSync } from "esbuild";
@@ -21,6 +21,7 @@ import {
   prepareNanoStateBlock,
   publicKeyToNanoAddress,
   scanStealthAnnouncement,
+  validateAnnouncement,
   type AnnouncementPage,
   type StealthAnnouncement,
 } from "../src/index.js";
@@ -204,6 +205,34 @@ describe("S1: announcements survive and losses are detected", () => {
     await store.close();
     writeFileSync(file, `${header}\n${line(1, "XX")}\n`);
     await expect(AnnouncementStore.open(10, file)).rejects.toMatchObject({ code: "CORRUPT_DATA_FILE" });
+  });
+
+  it("trims a long log on load exactly as if records had been evicted one by one", async () => {
+    const file = join(dir, "long.jsonl");
+    // The first announcement is evicted and stored again later; the second is evicted for good.
+    const [again, gone, ...rest] = Array.from({ length: 7 }, () => pay().announcement);
+    const live = new AnnouncementStore(3);
+    const written = await AnnouncementStore.open(100, file);
+    const epoch = written.epoch;
+    await written.close();
+    for (const a of [again, gone, ...rest, again]) appendFileSync(file, `${JSON.stringify(live.add(a))}\n`);
+    appendFileSync(file, '{"seq":9'); // Trimming must also happen after a partial last line.
+
+    const store = await AnnouncementStore.open(3, file);
+    expect([store.epoch, store.count, store.oldestSeq, store.nextSeq]).toEqual([epoch, 3, 6, 9]);
+    expect(store.list(0, 10)).toEqual(live.list(0, 10));
+    expect(store.add(again)).toBeNull();
+    expect(store.add(gone)?.seq).toBe(9);
+    await store.close();
+  });
+
+  it("lets a client skip a damaged record without hiding other errors", () => {
+    const good = pay();
+    const damaged = { ...good.announcement, ephemeralPubKey: "02".padEnd(64, "0") };
+    expect(codeOf(() => validateAnnouncement(damaged))).toBe("INVALID_POINT");
+    expect(codeOf(() => validateAnnouncement(good.announcement))).toBe("NO_ERROR");
+    const watchKey = { ...wallet, scanPublicKey: damaged.ephemeralPubKey };
+    expect(codeOf(() => scanStealthAnnouncement({ watchKey, announcement: good.announcement }))).toBe("INVALID_POINT");
   });
 
   it("bounds maxAnnouncements", async () => {
@@ -426,6 +455,48 @@ describe("Data file lock", () => {
     }
     const store = await AnnouncementStore.open(10, file);
     await store.close();
+  });
+
+  it("locks the resolved path, however the file is named", async () => {
+    mkdirSync(join(dir, "sub"));
+    // Built by hand because join() would normalise it. The file does not exist yet.
+    const first = await AnnouncementStore.open(10, `${dir}/sub/.././log.jsonl`);
+    await expect(AnnouncementStore.open(10, join(dir, "log.jsonl"))).rejects.toMatchObject({
+      code: "DATA_FILE_LOCKED",
+    });
+    await expect(AnnouncementStore.open(10, `${dir}/./log.jsonl`)).rejects.toMatchObject({
+      code: "DATA_FILE_LOCKED",
+    });
+    await first.close();
+  });
+
+  it("refuses a dangling symlink instead of replacing it", async () => {
+    const link = join(dir, "link.jsonl");
+    symlinkSync(join(dir, "missing"), link, "junction"); // Needs no privileges on Windows.
+    await expect(AnnouncementStore.open(10, link)).rejects.toMatchObject({ code: "DANGLING_DATA_FILE_LINK" });
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+  });
+
+  it("reports a storage failure in /health until a write succeeds", async () => {
+    const dataFile = join(dir, "log.jsonl");
+    const relay = await createAnnouncementRelay({ dataFile });
+    const health = async () => {
+      const res = await fetch(`${relay.url}/health`);
+      return [res.status, ((await res.json()) as { ok: boolean }).ok];
+    };
+    try {
+      expect(await post(relay.url, pay().announcement)).toBe(201);
+      expect(await health()).toEqual([200, true]);
+      renameSync(dataFile, `${dataFile}.old`);
+      expect(await post(relay.url, pay().announcement)).toBe(500);
+      expect(await health()).toEqual([503, false]);
+      renameSync(`${dataFile}.old`, dataFile);
+      expect(await health()).toEqual([503, false]);
+      expect(await post(relay.url, pay().announcement)).toBe(201);
+      expect(await health()).toEqual([200, true]);
+    } finally {
+      await relay.close();
+    }
   });
 
   it("does not acknowledge writes to a file that was moved away", async () => {
