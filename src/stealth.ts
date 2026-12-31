@@ -41,6 +41,7 @@ import {
   type WatchOnlyStealthKey,
 } from "./types.js";
 
+const POINT_HEX_RE = /^[0-9a-fA-F]{64}$/;
 const VIEW_TAG_RE = /^[0-9a-f]{2}$/;
 const STRICT_B64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const MAX_MEMO_BYTES = 256;
@@ -116,12 +117,11 @@ export function validateEncryptedMemoShape(memo: unknown): EncryptedStealthMemo 
   };
 }
 
-/** Validates a StealthAnnouncement structure strictly (canonical point, viewTag, outputIndex, optional memo). */
-export function validateAnnouncement(announcement: unknown): {
-  parsed: StealthAnnouncement;
-  R_ephPoint: EdPoint;
-  R_ephBytes: Uint8Array;
-} {
+/**
+ * Checks everything about an announcement except that ephemeralPubKey is a valid curve point, which is
+ * far slower. Only for announcements that passed validateAnnouncement() before.
+ */
+export function parseAnnouncementFields(announcement: unknown): StealthAnnouncement {
   if (!announcement || typeof announcement !== "object" || Array.isArray(announcement)) {
     throw new StealthError("INVALID_ANNOUNCEMENT", "Announcement must be an object");
   }
@@ -129,13 +129,9 @@ export function validateAnnouncement(announcement: unknown): {
   if (a.v !== 1) {
     throw new StealthError("INVALID_ANNOUNCEMENT", "Unsupported announcement version (expected 1)");
   }
-  if (typeof a.ephemeralPubKey !== "string") {
-    throw new StealthError("INVALID_ANNOUNCEMENT", "ephemeralPubKey must be a hex string");
+  if (typeof a.ephemeralPubKey !== "string" || !POINT_HEX_RE.test(a.ephemeralPubKey)) {
+    throw new StealthError("INVALID_ANNOUNCEMENT", "ephemeralPubKey must be a 64-character hex string");
   }
-  const R_ephPoint = decodePointStrict(a.ephemeralPubKey);
-  const R_ephBytes = encodePoint(R_ephPoint);
-  const canonicalEphHex = bytesToHex(R_ephBytes, false);
-
   if (typeof a.viewTag !== "string" || !VIEW_TAG_RE.test(a.viewTag)) {
     throw new StealthError(
       "INVALID_ANNOUNCEMENT",
@@ -161,16 +157,23 @@ export function validateAnnouncement(announcement: unknown): {
   }
 
   return {
-    parsed: {
-      v: 1,
-      ephemeralPubKey: canonicalEphHex,
-      viewTag: a.viewTag,
-      outputIndex,
-      ...(encryptedMemo !== undefined ? { encryptedMemo } : {}),
-    },
-    R_ephPoint,
-    R_ephBytes,
+    v: 1,
+    ephemeralPubKey: a.ephemeralPubKey.toLowerCase(),
+    viewTag: a.viewTag,
+    outputIndex,
+    ...(encryptedMemo !== undefined ? { encryptedMemo } : {}),
   };
+}
+
+/** Validates a StealthAnnouncement structure strictly (canonical point, viewTag, outputIndex, optional memo). */
+export function validateAnnouncement(announcement: unknown): {
+  parsed: StealthAnnouncement;
+  R_ephPoint: EdPoint;
+  R_ephBytes: Uint8Array;
+} {
+  const parsed = parseAnnouncementFields(announcement);
+  const R_ephPoint = decodePointStrict(parsed.ephemeralPubKey);
+  return { parsed, R_ephPoint, R_ephBytes: encodePoint(R_ephPoint) };
 }
 
 /** Encodes scan & spend public keys into a `nano_stealth1...` Bech32m meta-address. */
@@ -277,6 +280,9 @@ export function toWatchOnlyKey(wallet: StealthWallet): WatchOnlyStealthKey {
 /**
  * Sender-side derivation: produces a fresh, unlinkable L1 Nano `nano_...`
  * one-time address plus the public `StealthAnnouncement` to publish.
+ *
+ * The receiver cannot find the payment without the announcement, and it cannot be derived again.
+ * Store it (exportPaymentBackup()) and publish it before sending funds.
  */
 export function deriveStealthPayment(params: {
   metaAddress: string;
@@ -295,10 +301,17 @@ export function deriveStealthPayment(params: {
       if (typeof memo !== "string") {
         throw new StealthError("INVALID_MEMO", "memo must be a UTF-8 string");
       }
-      ptBuf = Buffer.from(memo, "utf8");
-      if (ptBuf.length > MAX_MEMO_BYTES) {
+      if (memo.endsWith("\0")) {
+        throw new StealthError("INVALID_MEMO", "memo must not end with a NUL character");
+      }
+      const memoBytes = Buffer.from(memo, "utf8");
+      if (memoBytes.length > MAX_MEMO_BYTES) {
         throw new StealthError("INVALID_MEMO", `memo exceeds ${MAX_MEMO_BYTES} UTF-8 bytes`);
       }
+      // Pad to a fixed size so the ciphertext does not reveal the memo's length.
+      ptBuf = Buffer.alloc(MAX_MEMO_BYTES);
+      memoBytes.copy(ptBuf);
+      memoBytes.fill(0);
     }
 
     const decoded = decodeMetaAddress(metaAddress);
@@ -375,7 +388,8 @@ export function deriveStealthPayment(params: {
 /**
  * Receiver / watch-only scanner: checks the 1-byte view tag first for speed,
  * then derives the one-time address and decrypts any encrypted memo.
- * Returns `null` if the announcement does not belong to this key (or memo auth fails on tag collision).
+ * Returns `null` if the announcement does not belong to this key. A memo that fails authentication is
+ * reported as `memoError` and does not hide the match. A match alone is not proof of payment.
  */
 export function scanStealthAnnouncement(params: {
   watchKey: WatchOnlyStealthKey | StealthWallet;
@@ -422,6 +436,7 @@ export function scanStealthAnnouncement(params: {
     }
 
     let memo: string | undefined;
+    let memoFailed = false;
     if (parsed.encryptedMemo !== undefined) {
       memoKey = deriveMemoKey(QBytes, R_ephBytes, SBytes, BBytes, parsed.outputIndex);
       const iv = decodeStrictBase64(parsed.encryptedMemo.iv, "iv");
@@ -435,10 +450,12 @@ export function scanStealthAnnouncement(params: {
         ptUpdate = decipher.update(ct);
         ptFinal = decipher.final();
         pt = Buffer.concat([ptUpdate, ptFinal]);
-        memo = pt.toString("utf8");
+        let end = pt.length;
+        while (end > 0 && pt[end - 1] === 0) end--;
+        memo = pt.toString("utf8", 0, end);
       } catch {
-        // Treat GCM authentication failure as a false-positive 1-byte view tag collision.
-        return null;
+        // Either a tampered memo or a 1-byte view tag collision. Only the chain can tell which.
+        memoFailed = true;
       }
     }
 
@@ -449,6 +466,7 @@ export function scanStealthAnnouncement(params: {
       outputIndex: parsed.outputIndex,
       viewTag: parsed.viewTag,
       ...(memo !== undefined ? { memo } : {}),
+      ...(memoFailed ? { memoError: "AUTHENTICATION_FAILED" as const } : {}),
     };
   } finally {
     QBytes.fill(0);

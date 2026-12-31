@@ -53,6 +53,19 @@ export {
 } from "./announcement-relay.js";
 
 export {
+  checkAnnouncementPage,
+  type AnnouncementCursor,
+  type AnnouncementPage,
+  type AnnouncementPageResult,
+} from "./sync.js";
+
+export {
+  exportPaymentBackup,
+  importPaymentBackup,
+  type StealthPaymentRecord,
+} from "./backup.js";
+
+export {
   BASE,
   CURVE_ORDER,
   FIELD_PRIME,
